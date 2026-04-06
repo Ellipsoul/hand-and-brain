@@ -5,7 +5,7 @@ import type { Lobby, Player } from "@/lib/types";
 export const runtime = "nodejs";
 
 const CreateLobbySchema = z.object({
-  player: z.object({ id: z.string(), name: z.string() }),
+  player: z.object({ id: z.string(), name: z.string().min(1).max(30).trim() }),
   baseTimeSeconds: z.number().int().positive().default(300),
   incrementSeconds: z.number().int().min(0).default(2),
 });

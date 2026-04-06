@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useParams, useRouter } from "next/navigation";
 import type { Lobby, LobbyRoles, Player, Role, Team } from "@/lib/types";
+import { useWebSocket } from "@/lib/useWebSocket";
 
 /**
  * Lobby page: shows current players, roles, and lets a player choose a role with
@@ -44,81 +45,36 @@ export default function LobbyPage(): ReactElement {
   // Local debounce guard (server also enforces)
   const [lastChangeAt, setLastChangeAt] = useState<number>(0);
 
-  // WebSocket connection
-  const wsRef = useMemo<{ current: WebSocket | null }>(
-    () => ({ current: null }),
-    [],
-  );
-  const [connected, setConnected] = useState<boolean>(false);
+  const handleOpen = useCallback((ws: WebSocket): void => {
+    setError("");
+    ws.send(JSON.stringify({ type: "join", lobbyId, player: { id: playerId, name } }));
+  }, [lobbyId, playerId, name]);
 
-  const connectWs = useCallback((): void => {
-    const protocol =
-      typeof window !== "undefined" && window.location.protocol === "https:"
-        ? "wss:"
-        : "ws:";
-    const url = `${protocol}//${window.location.host}/api/ws`;
-    const ws = new WebSocket(url);
-    wsRef.current = ws;
-    ws.addEventListener("open", () => {
-      setConnected(true);
-      setError("");
-      // send join
-      ws.send(
-        JSON.stringify({
-          type: "join",
-          lobbyId,
-          player: { id: playerId, name },
-        }),
-      );
-    });
-    ws.addEventListener("message", (ev) => {
-      try {
-        const msg = JSON.parse(String(ev.data));
-        if (msg.type === "lobby") {
-          setLobby(msg.lobby as Lobby);
-        } else if (msg.type === "joined") {
-          setLobby(msg.lobby as Lobby);
-        } else if (msg.type === "start") {
-          const gid = String(msg.gameId || "");
-          console.log("[lobby] start message received", msg);
-          if (gid) router.push(`/game/${gid}`);
-        } else if (msg.type === "error") {
-          console.error("[lobby] ws error", msg.error);
-          setError(String(msg.error));
-        }
-      } catch {}
-    });
-    ws.addEventListener("close", () => {
-      setConnected(false);
-    });
-    ws.addEventListener("error", (ev) => {
-      console.log(ev);
-      setConnected(false);
-      try {
-        // Some environments may not provide detailed error events
-        setError("WebSocket error: connection issue");
-      } catch {}
-    });
-  }, [wsRef, lobbyId, playerId, name, router]);
+  const handleMessage = useCallback((msg: unknown): void => {
+    const m = msg as { type: string; lobby?: Lobby; gameId?: unknown; error?: unknown };
+    if (m.type === "lobby" || m.type === "joined") {
+      setLobby(m.lobby as Lobby);
+    } else if (m.type === "start") {
+      const gid = String(m.gameId || "");
+      if (gid) router.push(`/game/${gid}`);
+    } else if (m.type === "error") {
+      setError(String(m.error));
+    }
+  }, [router]);
 
+  const { connected, reconnecting, send } = useWebSocket({
+    onOpen: handleOpen,
+    onMessage: handleMessage,
+  });
+
+  // Heartbeat to keep role presence alive
   useEffect(() => {
-    if (!lobbyId || !playerId) return;
-    connectWs();
+    if (!connected) return;
     const hb = setInterval(() => {
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: "heartbeat" }));
-      }
+      send(JSON.stringify({ type: "heartbeat" }));
     }, 10_000);
-    return () => {
-      clearInterval(hb);
-      if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {}
-        wsRef.current = null;
-      }
-    };
-  }, [lobbyId, playerId, connectWs, wsRef]);
+    return () => clearInterval(hb);
+  }, [connected, send]);
 
   /**
    * Returns the display name for a given player id occupying a role.
@@ -150,37 +106,14 @@ export default function LobbyPage(): ReactElement {
   const trySelect = async (
     sel: { team: Team; role: Role } | null,
   ): Promise<void> => {
-    if (busy) return;
+    if (busy || !connected) { setError("Disconnected"); return; }
     const now = Date.now();
     if (now - lastChangeAt < 3000) return; // client guard
     setBusy(true);
     setError("");
     try {
-      // Send role change over WebSocket (handle CONNECTING by deferring send)
-      const ws = wsRef.current;
-      if (!ws) {
-        setError("Disconnected");
-        return;
-      }
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "role", selection: sel }));
-        setLastChangeAt(now);
-        return;
-      }
-      if (ws.readyState === WebSocket.CONNECTING) {
-        const handler = () => {
-          try {
-            ws.send(JSON.stringify({ type: "role", selection: sel }));
-            setLastChangeAt(Date.now());
-          } finally {
-            ws.removeEventListener("open", handler);
-          }
-        };
-        ws.addEventListener("open", handler);
-        return;
-      }
-      setError("Disconnected");
-      return;
+      send(JSON.stringify({ type: "role", selection: sel }));
+      setLastChangeAt(now);
     } catch (e: unknown) {
       setError(String(e));
     } finally {
@@ -189,24 +122,13 @@ export default function LobbyPage(): ReactElement {
   };
 
   /**
-   * Cleanly leaves the lobby: notifies the server, closes the socket, navigates home.
+   * Cleanly leaves the lobby: notifies the server and navigates home.
+   * The hook's cleanup closes the socket on unmount.
    */
   const leaveLobby = useCallback((): void => {
-    try {
-      const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(JSON.stringify({ type: "leave", lobbyId, playerId }));
-        } catch {}
-        try {
-          ws.close();
-        } catch {}
-      }
-    } finally {
-      wsRef.current = null;
-      router.push("/");
-    }
-  }, [router, wsRef, lobbyId, playerId]);
+    send(JSON.stringify({ type: "leave", lobbyId, playerId }));
+    router.push("/");
+  }, [router, send, lobbyId, playerId]);
 
   /**
    * Copies the current lobby id to the clipboard with basic feedback.
@@ -234,15 +156,9 @@ export default function LobbyPage(): ReactElement {
       lobby?.roles.blackBrain,
   );
   const startGame = useCallback((): void => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      console.log("[lobby] sending start request");
-      ws.send(JSON.stringify({ type: "start" }));
-    } else {
-      console.warn("[lobby] cannot start, socket not open");
-      setError("Disconnected");
-    }
-  }, [wsRef]);
+    if (!connected) { setError("Disconnected"); return; }
+    send(JSON.stringify({ type: "start" }));
+  }, [connected, send]);
 
   return (
     <main className="min-h-screen bg-neutral-950 text-neutral-200 px-4 py-8">
@@ -265,11 +181,11 @@ export default function LobbyPage(): ReactElement {
             <div className="flex items-center gap-2">
               <span
                 className={"inline-block h-2 w-2 rounded-full " +
-                  (connected ? "bg-green-500" : "bg-red-500")}
+                  (connected ? "bg-green-500" : reconnecting ? "bg-yellow-500" : "bg-red-500")}
                 aria-hidden
               />
-              <span className={connected ? "text-green-400" : "text-red-400"}>
-                {connected ? "Connected" : "Disconnected"}
+              <span className={connected ? "text-green-400" : reconnecting ? "text-yellow-400" : "text-red-400"}>
+                {connected ? "Connected" : reconnecting ? "Reconnecting…" : "Disconnected"}
               </span>
             </div>
             <div>

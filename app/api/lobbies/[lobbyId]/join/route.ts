@@ -4,7 +4,7 @@ import type { Lobby, Player } from "@/lib/types";
 
 export const runtime = "nodejs";
 
-const JoinSchema = z.object({ player: z.object({ id: z.string(), name: z.string() }) });
+const JoinSchema = z.object({ player: z.object({ id: z.string(), name: z.string().min(1).max(30).trim() }) });
 
 export async function POST(
   req: Request,
