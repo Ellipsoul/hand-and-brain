@@ -103,10 +103,18 @@ export interface GameState {
   playerNames?: Record<string, string>;
   /** Server clocks. */
   clocks: ClockState;
+  /** Increment in seconds added to a side's clock after each of their moves. */
+  incrementSeconds: number;
   /** Creation timestamp (ms since epoch). */
   createdAt: number;
   /** Current game status. */
   status: "ACTIVE" | "PAUSED" | "WHITE_WON" | "BLACK_WON" | "DRAW";
+  /** PGN result string, set when game ends. */
+  result?: "1-0" | "0-1" | "1/2-1/2";
+  /** Human-readable reason for the result. */
+  resultReason?: string;
+  /** List of moves in SAN notation. */
+  moves: string[];
 }
 
 /**

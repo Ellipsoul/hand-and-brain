@@ -11,6 +11,8 @@ primary_region = "iad"
 [env]
   NODE_ENV = "production"
   PORT = "8080"
+  # REDIS_URL and ALLOWED_ORIGINS must be set as Fly secrets:
+  #   fly secrets set REDIS_URL=redis://... ALLOWED_ORIGINS=https://your-app.vercel.app
 
 [http_service]
   internal_port = 8080

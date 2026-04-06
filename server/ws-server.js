@@ -28,6 +28,10 @@ const PORT = process.env.PORT
   ? Number(process.env.PORT)
   : (process.env.WS_PORT ? Number(process.env.WS_PORT) : 4001);
 const HOST = process.env.NODE_ENV === "production" ? "0.0.0.0" : "localhost";
+if (process.env.NODE_ENV === "production" && !process.env.ALLOWED_ORIGINS) {
+  console.error("ALLOWED_ORIGINS must be set in production");
+  process.exit(1);
+}
 const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS?.split(",") || ["http://localhost:3000"];
 
 const redis = createClient({ url: REDIS_URL });
@@ -45,9 +49,7 @@ async function getLobby(redisClient, lobbyId) {
 
 async function setLobby(redisClient, lobby) {
   const key = `lobby:${lobby.id}`;
-  // Keep same TTL logic by calculating remaining ttl if needed (best-effort)
-  // For dev simplicity, we just overwrite without TTL change.
-  await redisClient.set(key, JSON.stringify(lobby));
+  await redisClient.set(key, JSON.stringify(lobby), { EX: 60 * 60 });
 }
 
 function roleKeyFromSelection(sel) {
@@ -82,10 +84,37 @@ function roleKeyFromSelection(sel) {
     console.log(`[ws] Allowed origins: ${ALLOWED_ORIGINS.join(", ")}`);
   });
 
-  // Map socket -\u003e session { lobbyId, playerId }
+  // Map socket -> session { lobbyId, playerId }
   const sessions = new Map();
   // Room map lobbyId -> Set of sockets
   const rooms = new Map();
+  // Pending clock timeouts: gameId -> NodeJS.Timeout
+  const clockTimeouts = new Map();
+
+  async function endByTimeout(gameId, lostSide) {
+    const gameStr = await redis.get(`game:${gameId}`);
+    if (!gameStr) return;
+    const game = JSON.parse(gameStr);
+    if (game.status !== "ACTIVE") return;
+    const winner = lostSide === "WHITE" ? "BLACK" : "WHITE";
+    game.status = winner === "WHITE" ? "WHITE_WON" : "BLACK_WON";
+    game.result = winner === "WHITE" ? "1-0" : "0-1";
+    game.resultReason = `${lostSide} lost on time`;
+    game.clocks.runningFor = null;
+    await redis.set(`game:${gameId}`, JSON.stringify(game), { EX: 60 * 60 });
+    broadcastGame(game.lobbyId, game);
+  }
+
+  function scheduleClockTimeout(gameId, lostSide, remainingMs) {
+    clearClockTimeout(gameId);
+    const t = setTimeout(() => endByTimeout(gameId, lostSide), remainingMs);
+    clockTimeouts.set(gameId, t);
+  }
+
+  function clearClockTimeout(gameId) {
+    const t = clockTimeouts.get(gameId);
+    if (t) { clearTimeout(t); clockTimeouts.delete(gameId); }
+  }
 
   function joinRoom(lobbyId, ws) {
     if (!rooms.has(lobbyId)) rooms.set(lobbyId, new Set());
@@ -278,6 +307,8 @@ function roleKeyFromSelection(sel) {
         }
         const gameId = sess.lobbyId;
         const chess = new Chess();
+        const baseMs = (lob.baseTimeSeconds || 300) * 1000;
+        const incrementSeconds = lob.incrementSeconds ?? 2;
         const game = {
           id: gameId,
           lobbyId: sess.lobbyId,
@@ -305,16 +336,18 @@ function roleKeyFromSelection(sel) {
             lob.players.map((p) => [p.id, p.name]),
           ),
           clocks: {
-            whiteMs: 0,
-            blackMs: 0,
+            whiteMs: baseMs,
+            blackMs: baseMs,
             lastTickAt: Date.now(),
-            runningFor: null,
+            runningFor: "WHITE",
           },
+          incrementSeconds,
           createdAt: Date.now(),
           status: "ACTIVE",
           moves: [],
         };
-        await redis.set(`game:${gameId}`, JSON.stringify(game));
+        await redis.set(`game:${gameId}`, JSON.stringify(game), { EX: 24 * 60 * 60 });
+        scheduleClockTimeout(gameId, "WHITE", baseMs);
         broadcastStart(sess.lobbyId, gameId);
         broadcastGame(sess.lobbyId, game);
         return;
@@ -382,7 +415,11 @@ function roleKeyFromSelection(sel) {
             );
             return;
           }
-        } catch {}
+        } catch (e) {
+          console.error("[ws] chess moves error", e);
+          ws.send(JSON.stringify({ type: "error", error: "Invalid game state" }));
+          return;
+        }
         game.selectedPiece = piece;
         await redis.set(`game:${gameId}`, JSON.stringify(game));
         const lobId = game.lobbyId;
@@ -406,6 +443,10 @@ function roleKeyFromSelection(sel) {
         const gameStr = await redis.get(`game:${gameId}`);
         if (!gameStr) return;
         const game = JSON.parse(gameStr);
+        if (game.status && game.status !== "ACTIVE") {
+          ws.send(JSON.stringify({ type: "error", error: "Game is not active" }));
+          return;
+        }
         const brainId = game.turn === "WHITE"
           ? game.players.whiteBrain
           : game.players.blackBrain;
@@ -447,11 +488,24 @@ function roleKeyFromSelection(sel) {
           );
           return;
         }
+        // Validate promotion piece if provided
+        const validPromotion = ["q", "r", "b", "n"];
+        if (promotion !== undefined && !validPromotion.includes(promotion)) {
+          ws.send(JSON.stringify({ type: "error", error: "Invalid promotion piece" }));
+          return;
+        }
         const move = chess.move({ from, to, promotion });
         if (!move) {
           ws.send(JSON.stringify({ type: "error", error: "Illegal move" }));
           return;
         }
+        // Tick clock: deduct elapsed time from the active side
+        clearClockTimeout(gameId);
+        const elapsed = Date.now() - (game.clocks.lastTickAt || Date.now());
+        const activeSide = game.clocks.runningFor || game.turn;
+        const activeMsKey = activeSide === "WHITE" ? "whiteMs" : "blackMs";
+        game.clocks[activeMsKey] = Math.max(0, game.clocks[activeMsKey] - elapsed);
+
         game.fen = chess.fen();
         game.moveNumber = game.moveNumber + 1;
         game.selectedPiece = null;
@@ -459,7 +513,13 @@ function roleKeyFromSelection(sel) {
         let status = "ACTIVE";
         let result = undefined;
         let resultReason = undefined;
-        if (chess.isCheckmate()) {
+        // Check timeout before checkmate (elapsed may have pushed ms to 0)
+        if (game.clocks[activeMsKey] === 0) {
+          const winner = activeSide === "WHITE" ? "BLACK" : "WHITE";
+          status = winner === "WHITE" ? "WHITE_WON" : "BLACK_WON";
+          result = winner === "WHITE" ? "1-0" : "0-1";
+          resultReason = `${activeSide} lost on time`;
+        } else if (chess.isCheckmate()) {
           const sideToMove = chess.turn() === "w" ? "WHITE" : "BLACK"; // checkmated side
           const winner = sideToMove === "WHITE" ? "BLACK" : "WHITE";
           status = winner === "WHITE" ? "WHITE_WON" : "BLACK_WON";
@@ -488,7 +548,27 @@ function roleKeyFromSelection(sel) {
         game.resultReason = resultReason;
         game.moves = Array.isArray(game.moves) ? game.moves : [];
         game.moves.push(move.san);
-        await redis.set(`game:${gameId}`, JSON.stringify(game));
+
+        // Update clock state
+        if (status === "ACTIVE") {
+          // Apply increment to the side that just moved
+          const incMs = (game.incrementSeconds || 0) * 1000;
+          game.clocks[activeMsKey] = game.clocks[activeMsKey] + incMs;
+          // Switch clock to the next side
+          const nextSide = activeSide === "WHITE" ? "BLACK" : "WHITE";
+          game.clocks.runningFor = nextSide;
+          game.clocks.lastTickAt = Date.now();
+          // Schedule timeout for next side
+          const nextMsKey = nextSide === "WHITE" ? "whiteMs" : "blackMs";
+          scheduleClockTimeout(gameId, nextSide, game.clocks[nextMsKey]);
+        } else {
+          // Game over: stop the clock
+          game.clocks.runningFor = null;
+        }
+
+        // Completed games get a shorter TTL (1 hour); active games keep 24 hours
+        const gameTtl = status !== "ACTIVE" ? 60 * 60 : 24 * 60 * 60;
+        await redis.set(`game:${gameId}`, JSON.stringify(game), { EX: gameTtl });
         broadcastGame(game.lobbyId, game);
         return;
       }
@@ -536,7 +616,8 @@ function roleKeyFromSelection(sel) {
       await new Promise((resolve) => httpServer.close(resolve));
       await redis.quit();
       process.exit(0);
-    } catch {
+    } catch (e) {
+      console.error("[ws] Shutdown error", e);
       process.exit(1);
     }
   };
