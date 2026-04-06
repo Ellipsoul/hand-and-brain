@@ -258,16 +258,18 @@ export default function GamePage(): ReactElement {
     return (
       <div className="w-full max-w-[560px]">
         <Chessboard
-          id="hab-board"
-          position={game?.fen || "start"}
-          boardOrientation={orientation}
-          arePiecesDraggable={Boolean(game && game.selectedPiece && isMyTurn && game.status === "ACTIVE")}
-          onSquareClick={onSquareClick}
-          onPieceDrop={onPieceDrop}
-          customSquareStyles={customSquareStyles()}
+          options={{
+            position: game?.fen || "start",
+            boardOrientation: orientation,
+            allowDragging: Boolean(game && game.selectedPiece && isMyTurn && game.status === "ACTIVE"),
+            onSquareClick: ({ square }) => onSquareClick(square),
+            onPieceDrop: ({ sourceSquare, targetSquare }) =>
+              targetSquare ? onPieceDrop(sourceSquare, targetSquare) : false,
+            squareStyles: customSquareStyles(),
+          }}
         />
       </div>
-    ) as unknown as ReactElement;
+    );
   }
 
   function nameFor(id?: string): string {
@@ -314,7 +316,7 @@ export default function GamePage(): ReactElement {
           </div>
         )}
       </div>
-    ) as unknown as ReactElement;
+    );
   }
 
   function roleTooltip(): string {

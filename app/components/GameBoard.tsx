@@ -32,14 +32,18 @@ export function GameBoard(props: GameBoardProps): ReactElement {
   return (
     <div className="w-full max-w-[560px]">
       <Chessboard
-        id="hab-board"
-        position={fen || "start"}
-        boardOrientation={orientation}
-        arePiecesDraggable={arePiecesDraggable}
-        onSquareClick={onSquareClick}
-        onPieceDrop={onPieceDrop}
-        customSquareStyles={customSquareStyles}
+        options={{
+          position: fen || "start",
+          boardOrientation: orientation,
+          allowDragging: arePiecesDraggable,
+          onSquareClick: ({ square }) => onSquareClick(square),
+          onPieceDrop: onPieceDrop
+            ? ({ sourceSquare, targetSquare }) =>
+                targetSquare ? onPieceDrop(sourceSquare, targetSquare) : false
+            : undefined,
+          squareStyles: customSquareStyles,
+        }}
       />
     </div>
-  ) as unknown as ReactElement;
+  );
 }
